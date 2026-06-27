@@ -1,0 +1,84 @@
+===========================================================================
+ gRPC <-> google-genai conversion snippets
+===========================================================================
+Reference helpers for translating between the gRPC wire messages
+(proto/computer_use.proto) and the google-genai SDK types, inside the server
+that drives Gemini. Kept separate from run_computer_use_demo.py on purpose.
+
+Key rule: ParseDict / MessageToDict operate on the Struct FIELD (args /
+response), NOT the whole message. The screenshot bytes are pulled directly
+from msg.screenshot.data -- never routed through MessageToDict (which would
+base64-encode them).
+
+Generate the proto stubs first:
+  python -m grpc_tools.protoc -I proto \
+      --python_out=. --grpc_python_out=. proto/computer_use.proto
+---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# OUTBOUND: Gemini types.FunctionCall  ->  gRPC FunctionCall message
+# (server receives an action from Gemini, sends it down to the client)
+# ---------------------------------------------------------------------------
+
+from google.protobuf.struct_pb2 import Struct
+from google.protobuf.json_format import ParseDict
+import computer_use_pb2  # generated from proto/computer_use.proto
+
+
+def gemini_fc_to_grpc(fc) -> "computer_use_pb2.FunctionCall":
+    """google.genai types.FunctionCall  ->  gRPC FunctionCall."""
+    return computer_use_pb2.FunctionCall(
+        id=fc.id or "",                          # fc.id may be None; proto string can't be
+        name=fc.name,
+        args=ParseDict(dict(fc.args or {}), Struct()),   # dict -> Struct
+    )
+    # Note: args are passed through UNTOUCHED (still normalized 0-999).
+    # The client denormalizes using the device_width/height it sent in StepRequest.
+
+
+# ---------------------------------------------------------------------------
+# INBOUND: gRPC FunctionResponse message  ->  Gemini types.FunctionResponse
+# (server receives the action result from the client, feeds it back to Gemini)
+# ---------------------------------------------------------------------------
+
+from google.protobuf.json_format import MessageToDict
+from google.genai import types
+
+
+def grpc_to_gemini_fr(msg) -> "types.FunctionResponse":
+    """gRPC FunctionResponse  ->  google.genai types.FunctionResponse."""
+    resp_dict = MessageToDict(msg.response)      # the Struct FIELD only, not msg itself
+                                                 # numeric values come back as float ->
+                                                 # int(...) any coords you need as ints
+
+    parts = None
+    if msg.HasField("screenshot"):              # absent for query actions (e.g. list_apps)
+        parts = [types.FunctionResponsePart(
+            inline_data=types.FunctionResponseBlob(
+                mime_type=msg.screenshot.mime_type,
+                data=msg.screenshot.data,        # raw bytes, straight through
+            )
+        )]
+
+    return types.FunctionResponse(
+        id=msg.id or None,
+        name=msg.name,
+        response=resp_dict,
+        parts=parts,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gotchas
+# ---------------------------------------------------------------------------
+# 1. MessageToDict(msg.response), NOT MessageToDict(msg). Running it over the
+#    whole message gives {id, name, response, screenshot} and base64-encodes
+#    the screenshot bytes -- wrong shape for types.FunctionResponse(response=).
+# 2. Pull image bytes directly: msg.screenshot.data. Do not send them through
+#    MessageToDict.
+# 3. For a Struct field, keys are preserved as-is ({"screen": ...} stays
+#    {"screen": ...}); camelCasing only affects regular proto messages, not
+#    the Struct well-known type. Only caveat: numbers decode as float.
+# 4. msg.HasField("screenshot") works because `screenshot` is `optional` in
+#    the proto.

@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package computeruse.v1;
+
+// Struct/Value are the protobuf "well-known types" that represent arbitrary
+// JSON. We use Struct for the action `args` and the action `response` because
+// their shape varies per action (click has x/y; open_app has package_name;
+// list_apps has neither) -- this mirrors google-genai's dict[str, Any] fields.
+import "google/protobuf/struct.proto";
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+//
+// One task STEP = one full perception-action loop (possibly many actions).
+// We model it as a single bidirectional stream so the loop state lives for
+// the whole step instead of re-establishing it on every action.
+//
+//   client                                  server (drives Gemini)
+//   ------                                  ----------------------
+//   --> ClientMessage{step_request} ------>
+//                                   <------ ServerMessage{action}   (FunctionCall)
+//   --> ClientMessage{action_result} ----->                         (FunctionResponse)
+//                                   <------ ServerMessage{action}
+//                  ... repeat ...
+//                                   <------ ServerMessage{finished} (StepResult) + close
+//
+service ComputerUse {
+  rpc ExecuteStep(stream ClientMessage) returns (stream ServerMessage);
+}
+
+// ---------------------------------------------------------------------------
+// Stream envelopes
+// ---------------------------------------------------------------------------
+
+// Anything the client sends up the stream.
+message ClientMessage {
+  oneof payload {
+    StepRequest      step_request  = 1;  // first message only: the goal + start state
+    FunctionResponse action_result = 2;  // every message after: result of the last action
+  }
+}
+
+// Anything the server sends down the stream.
+message ServerMessage {
+  oneof payload {
+    FunctionCall action   = 1;  // "execute this action"
+    StepResult   finished = 2;  // model emitted `done` / hit max-steps / errored
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Step lifecycle
+// ---------------------------------------------------------------------------
+
+// First message of the stream: what to do and what the screen looks like now.
+message StepRequest {
+  string     goal          = 1;  // natural-language objective for this step
+  Screenshot screenshot    = 2;  // the starting screen
+  int32      device_width  = 3;  // real device px, e.g. 1086 (for coord scaling)
+  int32      device_height = 4;  // real device px, e.g. 2355
+}
+
+// Terminal message of the stream.
+message StepResult {
+  bool   success = 1;
+  string reason  = 2;  // "done" | "max_steps" | "error: ..."
+}
+
+// ---------------------------------------------------------------------------
+// Core action messages (1:1 shadow of google-genai types)
+// ---------------------------------------------------------------------------
+
+// Server -> Client: an action to execute.
+// Mirrors google.genai.types.FunctionCall.
+message FunctionCall {
+  string                 id   = 1;  // correlation id; echo back in FunctionResponse
+  string                 name = 2;  // "click", "open_app", "list_apps", "drag_and_drop"...
+  google.protobuf.Struct args = 3;  // free-form: {x, y, intent, package_name, ...}
+}
+
+// Client -> Server: the result of executing the action.
+// Mirrors google.genai.types.FunctionResponse (+ FunctionResponseBlob).
+message FunctionResponse {
+  string                 id         = 1;  // SAME id as the FunctionCall
+  string                 name       = 2;  // SAME name as the FunctionCall
+  google.protobuf.Struct response   = 3;  // {"screen": ...} or {"apps": [...]} etc.
+
+  // OPTIONAL. Present for screen-changing actions (click, open_app, ...).
+  // ABSENT for query actions like list_apps, where the result is pure data
+  // in `response` and nothing on screen changed.
+  optional Screenshot    screenshot = 4;
+}
+
+//A device screenshot.
+message Screenshot {
+  bytes  data      = 1;  // raw image bytes
+  string mime_type = 2;  // e.g. "image/jpeg"
+  int32  width     = 3;  // device px (optional but handy for scaling/debug)
+  int32  height    = 4;  // device px
+}
